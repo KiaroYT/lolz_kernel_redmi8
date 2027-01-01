@@ -1,67 +1,72 @@
-name: Inspect Kernel Repo
+name: Build Kernel 4.19
 
 on:
   workflow_dispatch:
-    inputs:
-      ref:
-        description: "Rama o tag a inspeccionar (opcional)"
-        required: false
-        default: ""
 
 jobs:
-  audit:
+  build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout shallow
+      - name: Checkout kernel (shallow)
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
-          ref: ${{ inputs.ref || github.ref }}
 
-      - name: Generate single audit txt
+      - name: Install dependencies
         run: |
-          set -u
-          OUT="kernel_audit.txt"
-          {
-            echo "=== REPO & BRANCH ==="
-            echo "REPO: ${GITHUB_REPOSITORY}"
-            echo "REF: ${GITHUB_REF_NAME}"
-            git rev-parse --short HEAD 2>/dev/null || true
-            git log -n 5 --oneline 2>/dev/null || true
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache curl flex git libelf-dev libssl-dev lz4 python3 unzip zip
 
-            echo ""
-            echo "=== TOP LEVEL & WORKFLOWS ==="
-            ls -la
-            ls -la .github/workflows 2>/dev/null || true
+      - name: Download Clang 13 (Proton/AOSP friendly for 4.19)
+        run: |
+          mkdir -p $HOME/clang
+          curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android13-release/clang-r450784e.tar.gz" -o clang.tar.gz
+          tar -xzf clang.tar.gz -C $HOME/clang
+          rm clang.tar.gz
+          $HOME/clang/bin/clang --version
 
-            echo ""
-            echo "=== DEFCONFIGS ==="
-            find arch/arm64/configs arch/arm/configs -maxdepth 2 -type f 2>/dev/null | sort || true
+      - name: Find defconfig & Build
+        run: |
+          export PATH="$HOME/clang/bin:$PATH"
+          echo "=== Buscando defconfigs ==="
+          ls arch/arm64/configs/ | grep -iE "pine|mi439|sdm439|lolz|xiaomi" || ls arch/arm64/configs/
+          
+          # Cambia "pine_defconfig" por el nombre exacto si tu repo usa otro
+          DEFCONFIG=$(ls arch/arm64/configs/ | grep -iE "pine.*defconfig|mi439.*defconfig|sdm439.*defconfig" | head -n 1)
+          echo "Usando defconfig: $DEFCONFIG"
+          
+          if [ -z "$DEFCONFIG" ]; then
+            echo "ERROR: No se encontro el defconfig automatico. Mira la lista de arriba."
+            exit 1
+          fi
 
-            echo ""
-            echo "=== BUILD & ROM FILES ==="
-            find . -maxdepth 4 -type f \( \
-              -name "Makefile" -o -name "Kbuild" -o -name "Android.mk" -o \
-              -name "Android.bp" -o -name "BUILD.bazel" -o -name "BoardConfig*.mk" -o \
-              -name "*.sh" \
-            \) -not -path '*/.git/*' | sort
+          make -j$(nproc --all) O=out \
+            ARCH=arm64 \
+            SUBARCH=arm64 \
+            CC=clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            KCFLAGS="-Wno-error" \
+            "$DEFCONFIG"
 
-            echo ""
-            echo "=== MAKEFILE TOP (CLANG/LLVM/KCFLAGS) ==="
-            head -n 60 Makefile 2>/dev/null || true
-            grep -rnE "CLANG|LLVM|CC_VERSION|KCFLAGS|CROSS_COMPILE|CONFIG_CC" \
-              Makefile scripts/clang-version.sh Documentation/kbuild/llvm.rst 2>/dev/null | head -n 120 || true
+          make -j$(nproc --all) O=out \
+            ARCH=arm64 \
+            SUBARCH=arm64 \
+            CC=clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            KCFLAGS="-Wno-error"
 
-            echo ""
-            echo "=== CODE CLANG CHECKS ==="
-            grep -rnE "__clang__|__clang_major__|LLVM_IAS|ld\.lld" \
-              arch/arm64/ kernel/ scripts/ 2>/dev/null | head -n 120 || true
-          } > "$OUT"
-          ls -lh "$OUT"
-
-      - name: Upload audit txt
+      - name: Upload Kernel Image
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: kernel-audit-txt
-          path: kernel_audit.txt
-          if-no-files-found: error
+          name: kernel-output
+          path: |
+            out/arch/arm64/boot/Image.gz-dtb
+            out/arch/arm64/boot/Image
+            out/arch/arm64/boot/dtbo.img
